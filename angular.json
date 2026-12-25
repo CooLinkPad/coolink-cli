@@ -23,10 +23,13 @@
             "browser": "src/main.ts",
             "tsConfig": "tsconfig.app.json",
             "inlineStyleLanguage": "scss",
+            "allowedCommonJsDependencies": [
+              "@raymondfox/ts-toolbox/socket/browser"
+            ],
             "assets": [
               {
                 "glob": "**/*",
-                "input": "src/assets",
+                "input": "public/assets",
                 "output": "assets"
               }
             ],
@@ -70,6 +73,9 @@
             }
           },
           "defaultConfiguration": "development"
+        },
+        "test": {
+          "builder": "@angular/build:unit-test"
         }
       }
     }

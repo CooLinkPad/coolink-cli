@@ -1,22 +1,30 @@
-import { Component, signal } from "@angular/core";
-import { RouterOutlet } from "@angular/router";
-import { invoke } from "@tauri-apps/api/core";
+import { Component, OnInit, inject } from "@angular/core";
+import { RouterLink, RouterLinkActive, RouterOutlet } from "@angular/router";
+import { GamepadBridgeService } from "./core/services/gamepad-bridge.service";
+import { LogStoreService } from "./core/services/log-store.service";
+import { SessionHostService } from "./core/services/session-host.service";
+import { LogsConsoleComponent } from "./features/logs/logs-console.component";
+import { SignalingSocketService } from "./services/signaling-socket.service";
 
 @Component({
   selector: "app-root",
-  imports: [RouterOutlet],
+  imports: [
+    RouterOutlet,
+    RouterLink,
+    RouterLinkActive,
+    LogsConsoleComponent,
+  ],
   templateUrl: "./app.component.html",
   styleUrl: "./app.component.css",
 })
-export class AppComponent {
-  greetingMessage = signal("");
+export class AppComponent implements OnInit {
+  protected readonly signaling = inject(SignalingSocketService);
+  protected readonly gamepad = inject(GamepadBridgeService);
+  protected readonly sessionHost = inject(SessionHostService);
+  protected readonly logs = inject(LogStoreService);
 
-  greet(event: SubmitEvent, name: string): void {
-    event.preventDefault();
-
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    invoke<string>("greet", { name }).then((text) => {
-      this.greetingMessage.set(text);
-    });
+  ngOnInit(): void {
+    void this.gamepad.initialize();
+    void this.sessionHost.initialize();
   }
 }

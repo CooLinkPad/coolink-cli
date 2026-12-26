@@ -32,6 +32,7 @@ export interface StreamingStats {
   gamepadPacketsReceived: number;
   gamepadPacketsPerSec: number;
   audioActive: boolean;
+  encoderName?: string;
 }
 
 export interface WebRtcSignalEvent {
@@ -63,4 +64,5 @@ export const INITIAL_STREAMING_STATS: StreamingStats = {
   gamepadPacketsReceived: 0,
   gamepadPacketsPerSec: 0,
   audioActive: false,
+  encoderName: "",
 };

@@ -701,6 +701,7 @@ dependencies = [
  "vigem-rust",
  "wasapi",
  "webrtc",
+ "windows",
  "windows-capture",
 ]
 

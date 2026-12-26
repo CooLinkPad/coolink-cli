@@ -36,14 +36,21 @@ rayon = "1"
 vigem-rust = { version = "0.2.2", default-features = false, features = ["x360"] }
 windows-capture = "2.0.1"
 wasapi = "0.28.0"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
 
 
-# Optimize our crate + hot media crates even in `tauri dev` while keeping other deps fast
+# Optimize our crate + dependencies in `tauri dev` so SRTP/WebRTC/crypto never bottlenecks in debug mode
 [profile.dev]
 opt-level = 2
 
 [profile.dev.package."*"]
-opt-level = 0
+opt-level = 2
 
 [profile.dev.package.openh264]
 opt-level = 3

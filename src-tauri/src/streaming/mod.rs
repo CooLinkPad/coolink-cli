@@ -27,7 +27,7 @@ use webrtc::track::track_local::TrackLocal;
 
 use crate::capture::{LatestFrameSlot, VideoCaptureHandle};
 use crate::config::CoLinkConfig;
-use crate::encoder::{OpenH264VideoEncoder, VideoEncoder};
+use crate::encoder::create_best_video_encoder;
 use crate::events::{
     emit_gamepad_status, emit_log, emit_stream_stats, emit_webrtc_signal, LogLevel, LogSource,
     WebRtcSignalEvent,
@@ -78,6 +78,7 @@ pub struct StreamingStats {
     pub gamepad_packets_received: u64,
     pub gamepad_packets_per_sec: u32,
     pub audio_active: bool,
+    pub encoder_name: String,
 }
 
 impl Default for StreamingStats {
@@ -98,6 +99,7 @@ impl Default for StreamingStats {
             gamepad_packets_received: 0,
             gamepad_packets_per_sec: 0,
             audio_active: false,
+            encoder_name: String::new(),
         }
     }
 }
@@ -520,12 +522,15 @@ impl StreamingService {
             }));
         }
 
-        // RTCP reader task (handles PLI / FIR keyframe requests from browser)
+        // RTCP reader task (handles PLI / FIR keyframe requests from browser with 750ms cooldown
+        // to prevent keyframe storms over high-RTT internet routes)
         {
             let rtcp_stop = Arc::clone(&stop_flag);
             let kf_ref = Arc::clone(&keyframe_requested);
             tasks.push(tauri::async_runtime::spawn(async move {
                 let mut rtcp_buf = vec![0u8; 1500];
+                let pli_cooldown = Duration::from_millis(750);
+                let mut last_pli_at: Option<Instant> = None;
                 while !rtcp_stop.load(Ordering::Acquire) {
                     match tokio::time::timeout(
                         Duration::from_millis(250),
@@ -534,11 +539,16 @@ impl StreamingService {
                     .await
                     {
                         Ok(Ok((packets, _))) => {
-                            for pkt in packets {
+                            let wants_kf = packets.iter().any(|pkt| {
                                 let debug = format!("{pkt:?}");
-                                if debug.contains("PictureLossIndication")
+                                debug.contains("PictureLossIndication")
                                     || debug.contains("FullIntraRequest")
-                                {
+                            });
+                            if wants_kf {
+                                let allowed = last_pli_at
+                                    .is_none_or(|prev| prev.elapsed() >= pli_cooldown);
+                                if allowed {
+                                    last_pli_at = Some(Instant::now());
                                     kf_ref.store(true, Ordering::Release);
                                 }
                             }
@@ -550,26 +560,58 @@ impl StreamingService {
             }));
         }
 
-        // Dedicated OS thread for OpenH264 encoding (never blocks Tokio WebRTC reactor!)
-        // Event-driven via Condvar directly from WGC for VSync-locked smoothness + real elapsed duration.
+        // Dedicated OS thread for H.264 encoding (Media Foundation GPU HW first, OpenH264 CPU fallback).
+        // Event-driven via Condvar directly from WGC for VSync-locked smoothness + real monotonic timestamps.
         let (encoded_tx, mut encoded_rx) = mpsc::channel::<(Bytes, Duration)>(2);
         let encoder_thread = {
             let enc_stop = Arc::clone(&stop_flag);
             let kf_ref = Arc::clone(&keyframe_requested);
             let slot_ref = Arc::clone(&frame_slot);
+            let stats_ref = Arc::clone(&self.stats);
             let app_ref = app.clone();
 
             std::thread::Builder::new()
                 .name("colink-video-encoder".into())
                 .spawn(move || {
-                    let mut encoder = match OpenH264VideoEncoder::new(bitrate_bps, fps) {
-                        Ok(enc) => enc,
-                        Err(err) => {
-                            emit_log(&app_ref, LogSource::Streaming, LogLevel::Error, err, None);
-                            return;
-                        }
-                    };
+                    let (mut encoder, hw_fallback_reason) =
+                        match create_best_video_encoder(dst_w, dst_h, bitrate_bps, fps) {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                emit_log(&app_ref, LogSource::Streaming, LogLevel::Error, err, None);
+                                return;
+                            }
+                        };
 
+                    let enc_name = encoder.name().to_string();
+                    {
+                        let mut s = stats_ref.lock().unwrap_or_else(|p| p.into_inner());
+                        s.encoder_name = enc_name.clone();
+                    }
+
+                    if let Some(reason) = hw_fallback_reason {
+                        emit_log(
+                            &app_ref,
+                            LogSource::Streaming,
+                            LogLevel::Warn,
+                            format!(
+                                "Encoder GPU indisponivel ({reason}) — usando {enc_name} com controle estrito de bitrate."
+                            ),
+                            None,
+                        );
+                    } else {
+                        emit_log(
+                            &app_ref,
+                            LogSource::Streaming,
+                            LogLevel::Success,
+                            format!(
+                                "Encoder acelerado por hardware ativo: {enc_name} ({dst_w}x{dst_h} @ {fps}fps, {} Mbps CBR).",
+                                bitrate_bps / 1_000_000
+                            ),
+                            None,
+                        );
+                    }
+
+                    let stream_started = Instant::now();
                     let mut last_version = 0u64;
                     let mut last_sent_at = Instant::now();
                     let min_dur = Duration::from_millis(8);
@@ -597,7 +639,8 @@ impl StreamingService {
                             encoder.force_keyframe();
                         }
 
-                        if let Ok(h264_bytes) = encoder.encode_frame(&frame)
+                        let ts_ms = stream_started.elapsed().as_millis() as u64;
+                        if let Ok(h264_bytes) = encoder.encode_frame(&frame, ts_ms)
                             && !h264_bytes.is_empty()
                         {
                             let now = Instant::now();
@@ -716,6 +759,7 @@ impl StreamingService {
             gamepad_packets_received: 0,
             gamepad_packets_per_sec: 0,
             audio_active,
+            encoder_name: "Inicializando...".into(),
         };
 
         {

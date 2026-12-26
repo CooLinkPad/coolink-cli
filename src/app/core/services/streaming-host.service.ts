@@ -10,8 +10,19 @@ import {
   type StreamingStats,
   type WebRtcSignalEvent,
 } from "../models/streaming.models";
+import type {
+  IceServerEntry,
+  IceServersResponse,
+  TurnQuotaStatus,
+} from "../models/session.models";
 import { SignalingSocketService } from "../../services/signaling-socket.service";
 import { LogStoreService } from "./log-store.service";
+
+const FALLBACK_STUN_SERVERS: IceServerEntry[] = [
+  {
+    urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"],
+  },
+];
 
 function hasTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -32,6 +43,7 @@ export class StreamingHostService implements OnDestroy {
   readonly targets = signal<CaptureTarget[]>([]);
   readonly selectedTargetId = signal<string>("monitor:1");
   readonly stats = signal<StreamingStats>({ ...INITIAL_STREAMING_STATS });
+  readonly turnQuota = signal<TurnQuotaStatus | null>(null);
   readonly busy = signal<boolean>(false);
   readonly lastError = signal<string | null>(null);
 
@@ -155,6 +167,34 @@ export class StreamingHostService implements OnDestroy {
     this.bindSignaling(sessionId);
 
     const cfg = this.config();
+    let iceServers: IceServerEntry[] = FALLBACK_STUN_SERVERS;
+    try {
+      const iceRes = await this.signaling.request<IceServersResponse>(
+        "webrtc:get-ice-servers",
+        { sessionId },
+        6000,
+      );
+      if (iceRes?.iceServers?.length) {
+        iceServers = iceRes.iceServers;
+      }
+      if (iceRes?.quota) {
+        this.turnQuota.set(iceRes.quota);
+      }
+      if (!iceRes?.turnActive && iceRes?.fallbackReason) {
+        this.logs.add(
+          "NETWORK",
+          "WARN",
+          `TURN indisponivel (${iceRes.fallbackReason}) — iniciando somente com STUN gratuito.`,
+        );
+      }
+    } catch (err) {
+      this.logs.add(
+        "NETWORK",
+        "WARN",
+        `Falha ao obter ICE servers da API (usando STUN padrao): ${String(err)}`,
+      );
+    }
+
     try {
       const stats = await invoke<StreamingStats>("stream_start", {
         options: {
@@ -164,6 +204,7 @@ export class StreamingHostService implements OnDestroy {
           bitrateMbps: cfg.bitrateMbps,
           audioEnabled: cfg.audioEnabled,
           captureCursor: cfg.captureCursor,
+          iceServers,
         },
       });
       this.stats.set(stats);

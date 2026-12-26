@@ -196,6 +196,11 @@ impl GamepadService {
         guard.release_all()
     }
 
+    pub fn reset_sequence(&self) {
+        let mut guard = self.lock_inner();
+        guard.last_sequence = None;
+    }
+
     pub fn disconnect(&self) -> Result<(), GamepadError> {
         let mut guard = self.lock_inner();
         guard.disconnect()

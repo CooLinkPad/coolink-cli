@@ -30,12 +30,35 @@ openh264 = "0.9.10"
 opus-pure = "0.2.7"
 bytes = "1"
 dirs = "6"
+rayon = "1"
 
 [target.'cfg(windows)'.dependencies]
 vigem-rust = { version = "0.2.2", default-features = false, features = ["x360"] }
 windows-capture = "2.0.1"
 wasapi = "0.28.0"
 
+
+# Optimize our crate + hot media crates even in `tauri dev` while keeping other deps fast
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 0
+
+[profile.dev.package.openh264]
+opt-level = 3
+
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
+[profile.dev.package.opus-pure]
+opt-level = 3
+
+[profile.dev.package.rayon]
+opt-level = 3
+
+[profile.dev.package.windows-capture]
+opt-level = 3
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

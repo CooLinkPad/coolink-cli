@@ -153,6 +153,54 @@ import { StreamingHostService } from "../../core/services/streaming-host.service
               </span>
             }
           </div>
+
+          @if (streaming.turnQuota(); as quota) {
+            <div class="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5">
+              <div class="flex items-center justify-between text-[11px]">
+                <span class="font-semibold text-slate-300">
+                  Cota Cloudflare TURN ({{ quota.month }})
+                </span>
+                <span
+                  class="font-mono font-bold"
+                  [class]="
+                    quota.blocked
+                      ? 'text-rose-300'
+                      : quota.warningThresholdReached
+                        ? 'text-amber-300'
+                        : 'text-emerald-300'
+                  "
+                >
+                  {{ quota.usedGb.toFixed(2) }} / {{ quota.limitGb }} GB
+                  ({{ quota.percentUsed }}%)
+                </span>
+              </div>
+              <div class="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  class="h-full transition-all"
+                  [style.width.%]="quota.percentUsed"
+                  [class]="
+                    quota.blocked
+                      ? 'bg-rose-500'
+                      : quota.warningThresholdReached
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-500'
+                  "
+                ></div>
+              </div>
+              <div class="flex items-center justify-between text-[10px] text-slate-400">
+                <span>
+                  @if (quota.blocked) {
+                    Bloqueado ({{ quota.blockReason }}) — somente P2P/STUN
+                  } @else if (quota.configured) {
+                    STUN + TURN protegido • {{ quota.dailyIssues }}/{{ quota.maxIssuesPerDay }} hoje
+                  } @else {
+                    Somente STUN gratuito (TURN nao configurado)
+                  }
+                </span>
+                <span>Margem gratis: 1000 GB</span>
+              </div>
+            </div>
+          }
         </div>
       </div>
 

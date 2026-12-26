@@ -43,11 +43,41 @@ export interface PublicSessionView {
   approvedGuest: ApprovedGuestInfo | null;
 }
 
+export interface TurnQuotaStatus {
+  configured: boolean;
+  enabled: boolean;
+  month: string;
+  usedBytes: number;
+  usedGb: number;
+  limitGb: number;
+  remainingGb: number;
+  percentUsed: number;
+  dailyIssues: number;
+  maxIssuesPerDay: number;
+  warningThresholdReached: boolean;
+  blocked: boolean;
+  blockReason: string | null;
+}
+
+export interface IceServerEntry {
+  urls: string[];
+  username?: string;
+  credential?: string;
+}
+
+export interface IceServersResponse {
+  iceServers: IceServerEntry[];
+  turnActive: boolean;
+  fallbackReason: string | null;
+  quota: TurnQuotaStatus;
+}
+
 export interface ApiHealthResponse {
   status: "ok";
   service: string;
   wsPath: string;
   activeConnections: number;
   activeSessions: number;
+  turnQuota?: TurnQuotaStatus;
   timestamp: number;
 }

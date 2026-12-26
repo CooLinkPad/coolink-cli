@@ -5,6 +5,7 @@ import type {
   ApiHealthResponse,
   NetworkStatus,
   PublicSessionView,
+  TurnQuotaStatus,
 } from "../models/session.models";
 import { SignalingSocketService } from "../../services/signaling-socket.service";
 import { GamepadBridgeService } from "./gamepad-bridge.service";
@@ -103,6 +104,9 @@ export class SessionHostService implements OnDestroy {
       }
       const data = (await res.json()) as ApiHealthResponse;
       this.apiHealth.set(data);
+      if (data.turnQuota) {
+        this.streaming.turnQuota.set(data.turnQuota);
+      }
       this.apiReachable.set(true);
       this.lastError.set(null);
       this.logs.add("NETWORK", "SUCCESS", `coolink-api acessivel em ${this.apiBaseUrl()}.`, {
@@ -330,13 +334,21 @@ export class SessionHostService implements OnDestroy {
         "session:peer-disconnected",
         (payload) => {
           this.session.set(payload.session);
-          this.logs.add(
-            "NETWORK",
-            "WARN",
-            "O convidado desconectou da sala. Encerrando streaming e liberando inputs.",
-          );
-          void this.streaming.stopStreaming();
-          void this.gamepad.releaseAll(false);
+          if (payload.role === "approved_guest") {
+            this.logs.add(
+              "NETWORK",
+              "WARN",
+              "O convidado desconectou da sala. Encerrando streaming e liberando inputs.",
+            );
+            void this.streaming.stopStreaming();
+            void this.gamepad.releaseAll(false);
+          } else {
+            this.logs.add(
+              "NETWORK",
+              "INFO",
+              "Um pedido de entrada pendente foi cancelado pelo convidado.",
+            );
+          }
         },
       ),
     );
@@ -348,6 +360,35 @@ export class SessionHostService implements OnDestroy {
         this.session.set(null);
         this.hostToken = null;
       }),
+    );
+
+    this.unsubs.push(
+      this.signaling.on<{ quota: TurnQuotaStatus }>(
+        "turn:quota-updated",
+        (payload) => {
+          if (payload?.quota) {
+            this.streaming.turnQuota.set(payload.quota);
+          }
+        },
+      ),
+    );
+
+    this.unsubs.push(
+      this.signaling.on<{ quota: TurnQuotaStatus; reason?: string }>(
+        "turn:quota-exceeded",
+        (payload) => {
+          if (payload?.quota) {
+            this.streaming.turnQuota.set(payload.quota);
+          }
+          const msg =
+            payload?.reason ??
+            "Limite mensal de seguranca do TURN atingido — streaming encerrado automaticamente.";
+          this.lastError.set(msg);
+          this.logs.add("NETWORK", "ERROR", msg);
+          void this.streaming.stopStreaming();
+          void this.gamepad.releaseAll(false);
+        },
+      ),
     );
   }
 

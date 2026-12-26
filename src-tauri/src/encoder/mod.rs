@@ -1,9 +1,10 @@
 use openh264::encoder::{
-    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode,
-    UsageType,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, QpRange,
+    RateControlMode, UsageType, VuiConfig,
 };
 use openh264::formats::YUVSource;
 use openh264::OpenH264API;
+use rayon::prelude::*;
 
 #[derive(Clone)]
 pub struct Yuv420Frame {
@@ -16,8 +17,8 @@ pub struct Yuv420Frame {
 
 impl Yuv420Frame {
     pub fn new(width: usize, height: usize) -> Self {
-        let w = width & !1;
-        let h = height & !1;
+        let w = (width & !1).max(2);
+        let h = (height & !1).max(2);
         Self {
             width: w,
             height: h,
@@ -62,7 +63,8 @@ impl YUVSource for Yuv420Frame {
     }
 }
 
-/// Converts and scales an RGBA8 or BGRA8 buffer into an even-dimensioned YUV420p frame.
+/// Fast multi-threaded BGRA8/RGBA8 -> YUV420p scaler using precomputed X offsets
+/// (zero integer division in the inner pixel loop).
 #[allow(clippy::too_many_arguments)]
 pub fn rgba_or_bgra_to_yuv420_scaled(
     src: &[u8],
@@ -82,40 +84,77 @@ pub fn rgba_or_bgra_to_yuv420_scaled(
     let target_h = dst_h & !1;
     out.ensure_size(target_w, target_h);
 
+    let x_offsets: Vec<usize> = (0..target_w)
+        .map(|dx| ((dx * src_w) / target_w) * 4)
+        .collect();
+
     let uv_w = target_w / 2;
+    let src_len = src.len();
 
-    for dy in 0..target_h {
-        let sy = (dy * src_h) / target_h;
-        let row_offset = sy * src_pitch;
-        let y_row = dy * target_w;
-        let sample_uv = (dy & 1) == 0;
-        let uv_row = (dy / 2) * uv_w;
+    // Process 2 luma rows + 1 chroma row in parallel across CPU cores.
+    out.y
+        .par_chunks_mut(target_w * 2)
+        .zip(out.u.par_chunks_mut(uv_w))
+        .zip(out.v.par_chunks_mut(uv_w))
+        .enumerate()
+        .for_each(|(pair_idx, ((y_pair, u_row), v_row))| {
+            let dy0 = pair_idx * 2;
+            let dy1 = dy0 + 1;
+            let sy0 = (dy0 * src_h) / target_h;
+            let sy1 = (dy1 * src_h) / target_h;
+            let row0_base = sy0 * src_pitch;
+            let row1_base = sy1 * src_pitch;
 
-        for dx in 0..target_w {
-            let sx = (dx * src_w) / target_w;
-            let px = row_offset + sx * 4;
-            if px + 2 >= src.len() {
-                continue;
-            }
+            let (y_row0, y_row1) = y_pair.split_at_mut(target_w);
 
-            let (r, g, b) = if is_bgra {
-                (src[px + 2] as i32, src[px + 1] as i32, src[px] as i32)
+            if is_bgra {
+                for dx in 0..target_w {
+                    let px0 = row0_base + x_offsets[dx];
+                    if px0 + 2 < src_len {
+                        let b = src[px0] as i32;
+                        let g = src[px0 + 1] as i32;
+                        let r = src[px0 + 2] as i32;
+                        y_row0[dx] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+                        if (dx & 1) == 0 {
+                            let uv_i = dx >> 1;
+                            u_row[uv_i] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
+                            v_row[uv_i] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
+                        }
+                    }
+
+                    let px1 = row1_base + x_offsets[dx];
+                    if px1 + 2 < src_len {
+                        let b = src[px1] as i32;
+                        let g = src[px1 + 1] as i32;
+                        let r = src[px1 + 2] as i32;
+                        y_row1[dx] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+                    }
+                }
             } else {
-                (src[px] as i32, src[px + 1] as i32, src[px + 2] as i32)
-            };
+                for dx in 0..target_w {
+                    let px0 = row0_base + x_offsets[dx];
+                    if px0 + 2 < src_len {
+                        let r = src[px0] as i32;
+                        let g = src[px0 + 1] as i32;
+                        let b = src[px0 + 2] as i32;
+                        y_row0[dx] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+                        if (dx & 1) == 0 {
+                            let uv_i = dx >> 1;
+                            u_row[uv_i] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
+                            v_row[uv_i] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
+                        }
+                    }
 
-            let y_val = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            out.y[y_row + dx] = y_val.clamp(0, 255) as u8;
-
-            if sample_uv && (dx & 1) == 0 {
-                let u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                let uv_idx = uv_row + (dx / 2);
-                out.u[uv_idx] = u_val.clamp(0, 255) as u8;
-                out.v[uv_idx] = v_val.clamp(0, 255) as u8;
+                    let px1 = row1_base + x_offsets[dx];
+                    if px1 + 2 < src_len {
+                        let r = src[px1] as i32;
+                        let g = src[px1 + 1] as i32;
+                        let b = src[px1 + 2] as i32;
+                        y_row1[dx] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+                    }
+                }
             }
-        }
-    }
+        });
 }
 
 pub trait VideoEncoder: Send {
@@ -131,17 +170,26 @@ pub struct OpenH264VideoEncoder {
 impl OpenH264VideoEncoder {
     pub fn new(bitrate_bps: u32, fps: u32) -> Result<Self, String> {
         let api = OpenH264API::from_source();
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4) as u16)
+            .unwrap_or(2);
+
+        // CameraVideoRealTime + Complexity::Low + skip_frames(false) + Bufferbased
+        // avoids heavy screen-content hashing and prevents OpenH264 from dropping game frames.
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bitrate_bps))
             .max_frame_rate(FrameRate::from_hz(fps as f32))
-            .rate_control_mode(RateControlMode::Bitrate)
-            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Bufferbased)
+            .usage_type(UsageType::CameraVideoRealTime)
             .complexity(Complexity::Low)
+            .qp(QpRange::new(18, 38))
+            .scene_change_detect(false)
             .adaptive_quantization(false)
             .background_detection(false)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.saturating_mul(2)))
-            .skip_frames(true)
-            .num_threads(0);
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.saturating_mul(3)))
+            .skip_frames(false)
+            .vui(VuiConfig::bt601())
+            .num_threads(threads);
 
         let inner = Encoder::with_api_config(api, config)
             .map_err(|err| format!("Falha ao inicializar OpenH264: {err}"))?;
@@ -180,7 +228,7 @@ mod tests {
         let rgba = vec![120u8; 320 * 180 * 4];
         rgba_or_bgra_to_yuv420_scaled(&rgba, 320, 180, 320 * 4, false, 320, 180, &mut frame);
 
-        let mut encoder = OpenH264VideoEncoder::new(1_000_000, 30).expect("init openh264");
+        let mut encoder = OpenH264VideoEncoder::new(4_000_000, 60).expect("init openh264");
         encoder.force_keyframe();
         let bytes = encoder.encode_frame(&frame).expect("encode frame");
         assert!(!bytes.is_empty());

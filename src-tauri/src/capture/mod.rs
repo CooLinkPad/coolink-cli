@@ -3,7 +3,7 @@ pub mod audio;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -106,17 +106,85 @@ pub fn enumerate_capture_targets() -> Vec<CaptureTarget> {
     Vec::new()
 }
 
+struct FrameSlotInner {
+    frame: Option<Arc<Yuv420Frame>>,
+    version: u64,
+    closed: bool,
+}
+
+/// Condvar-backed latest-frame-wins handoff between WGC capture thread and video encoder thread.
+/// Eliminates polling jitter and clones only an `Arc` pointer instead of 1.4 MB per frame.
 pub struct LatestFrameSlot {
-    pub frame: Mutex<Option<Yuv420Frame>>,
-    pub version: std::sync::atomic::AtomicU64,
+    inner: Mutex<FrameSlotInner>,
+    ready: Condvar,
 }
 
 impl Default for LatestFrameSlot {
     fn default() -> Self {
         Self {
-            frame: Mutex::new(None),
-            version: std::sync::atomic::AtomicU64::new(0),
+            inner: Mutex::new(FrameSlotInner {
+                frame: None,
+                version: 0,
+                closed: false,
+            }),
+            ready: Condvar::new(),
         }
+    }
+}
+
+impl LatestFrameSlot {
+    pub fn publish(&self, frame: Arc<Yuv420Frame>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.frame = Some(frame);
+        guard.version = guard.version.wrapping_add(1);
+        self.ready.notify_one();
+    }
+
+    pub fn close(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.closed = true;
+        self.ready.notify_all();
+    }
+
+    /// Waits for a newer frame than `last_version`, or returns the latest frame on timeout
+    /// so static screens still send periodic keep-alive/keyframe updates.
+    pub fn wait_next(
+        &self,
+        last_version: u64,
+        timeout: Duration,
+    ) -> Option<(Arc<Yuv420Frame>, u64, bool)> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if guard.closed {
+            return None;
+        }
+
+        if guard.version == last_version {
+            let (next_guard, _) = self
+                .ready
+                .wait_timeout(guard, timeout)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+        }
+
+        if guard.closed {
+            return None;
+        }
+
+        let is_new = guard.version != last_version;
+        guard
+            .frame
+            .as_ref()
+            .map(|f| (Arc::clone(f), guard.version, is_new))
     }
 }
 
@@ -137,7 +205,9 @@ struct WgcCaptureHandler {
     last_converted: Option<Instant>,
     slot: Arc<LatestFrameSlot>,
     stop_flag: Arc<AtomicBool>,
-    working_yuv: Yuv420Frame,
+    // Ping-pong reusable buffers so zero heap allocations occur after warmup
+    buffers: [Arc<Yuv420Frame>; 2],
+    next_buf: usize,
 }
 
 #[cfg(windows)]
@@ -154,7 +224,11 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
             last_converted: None,
             slot: flags.slot,
             stop_flag: flags.stop_flag,
-            working_yuv: Yuv420Frame::new(flags.dst_w, flags.dst_h),
+            buffers: [
+                Arc::new(Yuv420Frame::new(flags.dst_w, flags.dst_h)),
+                Arc::new(Yuv420Frame::new(flags.dst_w, flags.dst_h)),
+            ],
+            next_buf: 0,
         })
     }
 
@@ -186,6 +260,10 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
         let is_bgra = buffer.color_format() == ColorFormat::Bgra8;
         let raw = buffer.as_raw_buffer();
 
+        let slot_idx = self.next_buf;
+        self.next_buf ^= 1;
+
+        let target_yuv = Arc::make_mut(&mut self.buffers[slot_idx]);
         rgba_or_bgra_to_yuv420_scaled(
             raw,
             src_w,
@@ -194,21 +272,16 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
             is_bgra,
             self.dst_w,
             self.dst_h,
-            &mut self.working_yuv,
+            target_yuv,
         );
 
-        let mut guard = self
-            .slot
-            .frame
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(self.working_yuv.clone());
-        self.slot.version.fetch_add(1, Ordering::Release);
+        self.slot.publish(Arc::clone(&self.buffers[slot_idx]));
         Ok(())
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
         self.stop_flag.store(true, Ordering::Release);
+        self.slot.close();
         Ok(())
     }
 }
@@ -216,6 +289,7 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
 #[cfg(windows)]
 pub struct VideoCaptureHandle {
     stop_flag: Arc<AtomicBool>,
+    slot: Arc<LatestFrameSlot>,
     control: Option<CaptureControl<WgcCaptureHandler, Box<dyn std::error::Error + Send + Sync>>>,
     pub target_title: String,
 }
@@ -236,12 +310,13 @@ impl VideoCaptureHandle {
         } else {
             CursorCaptureSettings::WithoutCursor
         };
-        let min_frame_interval = Duration::from_micros(1_000_000 / (fps.max(15) as u64));
+        // Slightly faster than exact 1/fps so VSync jitter never causes us to skip a beat
+        let min_frame_interval = Duration::from_micros(900_000 / (fps.max(15) as u64));
         let flags = WgcFlags {
             dst_w,
             dst_h,
             min_frame_interval,
-            slot,
+            slot: Arc::clone(&slot),
             stop_flag: Arc::clone(&stop_flag),
         };
 
@@ -272,6 +347,7 @@ impl VideoCaptureHandle {
                 .map_err(|err| format!("Falha ao iniciar captura da janela: {err}"))?;
             return Ok(Self {
                 stop_flag,
+                slot,
                 control: Some(control),
                 target_title: title,
             });
@@ -307,6 +383,7 @@ impl VideoCaptureHandle {
 
         Ok(Self {
             stop_flag,
+            slot,
             control: Some(control),
             target_title: title,
         })
@@ -314,6 +391,7 @@ impl VideoCaptureHandle {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        self.slot.close();
         if let Some(control) = self.control.take() {
             let _ = control.stop();
         }

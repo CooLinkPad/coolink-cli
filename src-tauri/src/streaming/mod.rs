@@ -15,6 +15,7 @@ use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -38,6 +39,16 @@ use crate::capture::audio::AudioCaptureHandle;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct IceServerConfig {
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub credential: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StreamingStartOptions {
     pub target_id: String,
     pub resolution: String,
@@ -45,6 +56,8 @@ pub struct StreamingStartOptions {
     pub bitrate_mbps: u32,
     pub audio_enabled: bool,
     pub capture_cursor: bool,
+    #[serde(default)]
+    pub ice_servers: Vec<IceServerConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +106,8 @@ struct ActiveStream {
     peer: Arc<RTCPeerConnection>,
     stop_flag: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
+    frame_slot: Arc<LatestFrameSlot>,
+    encoder_thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(windows)]
     video_capture: Option<VideoCaptureHandle>,
     #[cfg(windows)]
@@ -177,10 +192,56 @@ impl StreamingService {
             .with_interceptor_registry(registry)
             .build();
 
+        let ice_servers: Vec<RTCIceServer> = if options.ice_servers.is_empty() {
+            vec![RTCIceServer {
+                urls: vec![
+                    "stun:stun.cloudflare.com:3478".to_owned(),
+                    "stun:stun.l.google.com:19302".to_owned(),
+                ],
+                ..Default::default()
+            }]
+        } else {
+            options
+                .ice_servers
+                .iter()
+                .filter(|s| !s.urls.is_empty())
+                .map(|s| RTCIceServer {
+                    urls: s.urls.clone(),
+                    username: s.username.clone(),
+                    credential: s.credential.clone(),
+                })
+                .collect()
+        };
+
+        let has_turn = ice_servers
+            .iter()
+            .any(|s| s.urls.iter().any(|u| u.starts_with("turn:") || u.starts_with("turns:")));
+
+        emit_log(
+            &app,
+            LogSource::Streaming,
+            LogLevel::Info,
+            if has_turn {
+                format!(
+                    "WebRTC ICE configurado com STUN + TURN ({} servidores).",
+                    ice_servers.len()
+                )
+            } else {
+                format!(
+                    "WebRTC ICE configurado somente com STUN gratuito ({} servidores).",
+                    ice_servers.len()
+                )
+            },
+            None,
+        );
+
         let peer = Arc::new(
-            api.new_peer_connection(RTCConfiguration::default())
-                .await
-                .map_err(|e| format!("Falha ao criar RTCPeerConnection: {e}"))?,
+            api.new_peer_connection(RTCConfiguration {
+                ice_servers,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("Falha ao criar RTCPeerConnection: {e}"))?,
         );
 
         let video_track = Arc::new(TrackLocalStaticSample::new(
@@ -206,7 +267,7 @@ impl StreamingService {
             "colink-stream".to_owned(),
         ));
 
-        let _audio_sender = peer
+        let audio_sender = peer
             .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
             .await
             .map_err(|e| format!("Falha ao adicionar trilha de audio: {e}"))?;
@@ -235,7 +296,9 @@ impl StreamingService {
             let stats_ref = Arc::clone(&self.stats);
             let app_ref = app.clone();
             let kf_ref = Arc::clone(&keyframe_requested);
+            let gp_ref = Arc::clone(&gamepad);
             data_channel.on_open(Box::new(move || {
+                gp_ref.reset_sequence();
                 kf_ref.store(true, Ordering::Release);
                 let snapshot = {
                     let mut s = stats_ref.lock().unwrap_or_else(|p| p.into_inner());
@@ -437,6 +500,26 @@ impl StreamingService {
             }
         }
 
+        // Drain RTCP packets on audio sender so internal interceptor buffers never stall
+        {
+            let rtcp_stop = Arc::clone(&stop_flag);
+            tasks.push(tauri::async_runtime::spawn(async move {
+                let mut rtcp_buf = vec![0u8; 1500];
+                while !rtcp_stop.load(Ordering::Acquire) {
+                    match tokio::time::timeout(
+                        Duration::from_millis(500),
+                        audio_sender.read(&mut rtcp_buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(_)) => break,
+                        Err(_) => continue,
+                    }
+                }
+            }));
+        }
+
         // RTCP reader task (handles PLI / FIR keyframe requests from browser)
         {
             let rtcp_stop = Arc::clone(&stop_flag);
@@ -467,93 +550,97 @@ impl StreamingService {
             }));
         }
 
-        // Video encode + RTP pump task
-        {
+        // Dedicated OS thread for OpenH264 encoding (never blocks Tokio WebRTC reactor!)
+        // Event-driven via Condvar directly from WGC for VSync-locked smoothness + real elapsed duration.
+        let (encoded_tx, mut encoded_rx) = mpsc::channel::<(Bytes, Duration)>(2);
+        let encoder_thread = {
             let enc_stop = Arc::clone(&stop_flag);
             let kf_ref = Arc::clone(&keyframe_requested);
             let slot_ref = Arc::clone(&frame_slot);
+            let app_ref = app.clone();
+
+            std::thread::Builder::new()
+                .name("colink-video-encoder".into())
+                .spawn(move || {
+                    let mut encoder = match OpenH264VideoEncoder::new(bitrate_bps, fps) {
+                        Ok(enc) => enc,
+                        Err(err) => {
+                            emit_log(&app_ref, LogSource::Streaming, LogLevel::Error, err, None);
+                            return;
+                        }
+                    };
+
+                    let mut last_version = 0u64;
+                    let mut last_sent_at = Instant::now();
+                    let min_dur = Duration::from_millis(8);
+                    let max_dur = Duration::from_millis(250);
+
+                    while !enc_stop.load(Ordering::Acquire) {
+                        let Some((frame, version, is_new)) =
+                            slot_ref.wait_next(last_version, Duration::from_millis(200))
+                        else {
+                            break;
+                        };
+
+                        if enc_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        let force_kf = kf_ref.swap(false, Ordering::AcqRel);
+                        if !is_new && !force_kf && last_sent_at.elapsed() < Duration::from_millis(200)
+                        {
+                            continue;
+                        }
+
+                        last_version = version;
+                        if force_kf {
+                            encoder.force_keyframe();
+                        }
+
+                        if let Ok(h264_bytes) = encoder.encode_frame(&frame)
+                            && !h264_bytes.is_empty()
+                        {
+                            let now = Instant::now();
+                            let elapsed = now
+                                .saturating_duration_since(last_sent_at)
+                                .clamp(min_dur, max_dur);
+                            last_sent_at = now;
+
+                            // Non-blocking try_send: drops stale frame if RTP writer is behind
+                            let _ = encoded_tx.try_send((Bytes::from(h264_bytes), elapsed));
+                        }
+                    }
+                })
+                .ok()
+        };
+
+        // Lean async RTP sample writer
+        {
+            let rtp_stop = Arc::clone(&stop_flag);
             let track_ref = Arc::clone(&video_track);
             let frames_total = Arc::clone(&video_frames_sent);
             let frames_win = Arc::clone(&video_frames_window);
             let bytes_win = Arc::clone(&video_bytes_window);
-            let app_ref = app.clone();
 
             tasks.push(tauri::async_runtime::spawn(async move {
-                let mut encoder = match OpenH264VideoEncoder::new(bitrate_bps, fps) {
-                    Ok(enc) => enc,
-                    Err(err) => {
-                        emit_log(
-                            &app_ref,
-                            LogSource::Streaming,
-                            LogLevel::Error,
-                            err,
-                            None,
-                        );
-                        return;
-                    }
-                };
-
-                let frame_interval = Duration::from_micros(1_000_000 / (fps.max(15) as u64));
-                let mut ticker = tokio::time::interval(frame_interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-                let mut last_encoded: Option<crate::encoder::Yuv420Frame> = None;
-                let mut last_version = 0u64;
-                let mut ticks_since_send = 0u32;
-
-                while !enc_stop.load(Ordering::Acquire) {
-                    ticker.tick().await;
-                    if enc_stop.load(Ordering::Acquire) {
-                        break;
-                    }
-
-                    let current_ver = slot_ref.version.load(Ordering::Acquire);
-                    if current_ver != last_version {
-                        let cloned = {
-                            let guard = slot_ref
-                                .frame
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner());
-                            guard.clone()
-                        };
-                        if cloned.is_some() {
-                            last_encoded = cloned;
-                            last_version = current_ver;
-                        }
-                    }
-
-                    let Some(frame) = last_encoded.as_ref() else {
-                        continue;
-                    };
-
-                    let force_kf = kf_ref.swap(false, Ordering::AcqRel);
-                    if force_kf {
-                        encoder.force_keyframe();
-                    }
-
-                    // If screen is static, still send periodic keep-alive frame ~4 times/sec
-                    ticks_since_send += 1;
-                    if !force_kf && current_ver == last_version && ticks_since_send < (fps / 4).max(1)
+                while !rtp_stop.load(Ordering::Acquire) {
+                    match tokio::time::timeout(Duration::from_millis(200), encoded_rx.recv()).await
                     {
-                        // New frame arrived on this tick? current_ver already updated above;
-                        // only skip if we already encoded this exact version earlier.
-                    }
-
-                    if let Ok(h264_bytes) = encoder.encode_frame(frame)
-                        && !h264_bytes.is_empty()
-                    {
-                        let len = h264_bytes.len() as u64;
-                        let sample = Sample {
-                            data: Bytes::from(h264_bytes),
-                            duration: frame_interval,
-                            ..Default::default()
-                        };
-                        if track_ref.write_sample(&sample).await.is_ok() {
-                            frames_total.fetch_add(1, Ordering::Relaxed);
-                            frames_win.fetch_add(1, Ordering::Relaxed);
-                            bytes_win.fetch_add(len, Ordering::Relaxed);
-                            ticks_since_send = 0;
+                        Ok(Some((data, duration))) => {
+                            let len = data.len() as u64;
+                            let sample = Sample {
+                                data,
+                                duration,
+                                ..Default::default()
+                            };
+                            if track_ref.write_sample(&sample).await.is_ok() {
+                                frames_total.fetch_add(1, Ordering::Relaxed);
+                                frames_win.fetch_add(1, Ordering::Relaxed);
+                                bytes_win.fetch_add(len, Ordering::Relaxed);
+                            }
                         }
+                        Ok(None) => break,
+                        Err(_) => continue,
                     }
                 }
             }));
@@ -642,6 +729,8 @@ impl StreamingService {
                 peer,
                 stop_flag,
                 keyframe_requested,
+                frame_slot,
+                encoder_thread,
                 #[cfg(windows)]
                 video_capture: Some(video_capture),
                 #[cfg(windows)]
@@ -733,9 +822,13 @@ impl StreamingService {
 
         if let Some(mut active) = taken {
             active.stop_flag.store(true, Ordering::Release);
+            active.frame_slot.close();
             #[cfg(windows)]
             if let Some(mut vc) = active.video_capture.take() {
                 vc.stop();
+            }
+            if let Some(handle) = active.encoder_thread.take() {
+                let _ = handle.join();
             }
             #[cfg(windows)]
             if let Some(mut ac) = active.audio_capture.take() {

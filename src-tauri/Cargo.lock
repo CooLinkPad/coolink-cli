@@ -691,6 +691,7 @@ dependencies = [
  "dirs 6.0.0",
  "openh264",
  "opus-pure",
+ "rayon",
  "serde",
  "serde_json",
  "tauri",
